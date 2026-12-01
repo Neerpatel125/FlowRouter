@@ -3,7 +3,7 @@ from pathlib import Path
 _SRC = next(p for p in Path(__file__).resolve().parents if (p / 'maxflow_accelerator.py').exists()) # the directory holding the shared modules (src/), found by search so this file works sitting in src/ or one folder below it
 sys.path.insert(0, str(_SRC))
 sys.path.insert(0, str(_SRC.parent / 'augment'))
-os.chdir(_SRC) # both originals resolve most paths against the CWD; re-root so this copy behaves like src/
+import csv
 import math
 import pickle
 import json
@@ -35,7 +35,11 @@ class CubeDistance(Enum):
 
 _cli = argparse.ArgumentParser(description = "Part B timeseries run: reads ../result/pbp_log.pkl and a_clean.json, writes the routed block graph.")
 _cli.add_argument('--distance', type = int, required = True, choices = [m.cube_distance for m in CubeDistance], help = 'CUBE_DISTANCE to run at')
-_distance = next(m for m in CubeDistance if m.cube_distance == _cli.parse_args().distance)
+_cli.add_argument('--delay-stats', type=Path, metavar='CSV', help='also write the per-type delay counts and added volume to this CSV file')
+_args = _cli.parse_args()
+_distance = next(m for m in CubeDistance if m.cube_distance == _args.distance)
+delay_stats_path = _args.delay_stats.resolve() if _args.delay_stats else None
+os.chdir(_SRC) # existing graph paths are relative to src/
 
 
 TRIAL_SEED = int(os.environ.get('TOPOLS_TRIAL_SEED', str(_distance.trial_seed)))
@@ -103,7 +107,8 @@ graph = json.loads(Path('../result/a_clean.json').read_text())
 
 height = 0 # We define the height of an ECC as the height at its base
 
-delay = 0
+delay_counts = _c.Counter()
+delay_rounds = _c.Counter()
 undelivered_fractional_ticks = 0
 
 new_fractional_delay_found = False
@@ -116,6 +121,14 @@ baked_cubes = set()
 backup_t_injection_reserved = {} # T event -> the (x, y) square held for its injection route. A square rather than a cell: a gate and its backup T-injection cube rise together, and it is the square whose column has to stay clear for the cultivation under it to finish
 machinery_cells = {} # cell -> the T event whose injection machinery occupies it. Every membership test reads it exactly as the old set did; the value is what lets _eliminate find a deleted gate's machinery, which a bare set could never answer
 conditional_markers = []
+
+def record_delay(kind, rounds):
+    """Count one applied delay. Only circuit-wide waits add ECC rounds and a visible plane."""
+    delay_counts[kind] += 1
+    delay_rounds[kind] += rounds
+    if rounds:
+        delay_planes.append((height, 'whole' if kind == 'full_cube' else kind))
+
 def terminal_cube_kind(pipe_kind):
     axis = pipe_kind.find('O')
     reference_letter = pipe_kind[0] if axis == 2 else pipe_kind[1 - axis]
@@ -669,7 +682,7 @@ def step_one_height():
     outer `continue`s at the fractional-delay and post-fold checks -- the ONLY two while-level
     continues; every other continue/break belongs to an inner loop). MAX_HEIGHT/abort and the
     progress bar stay in the driver below."""
-    global height, delay, undelivered_fractional_ticks, new_fractional_delay_found, paid_height, prepaid_layers, baked_cubes, machinery_cells, current_height_cubes, next_height_cubes, pos_to_events
+    global height, undelivered_fractional_ticks, new_fractional_delay_found, paid_height, prepaid_layers, baked_cubes, machinery_cells, current_height_cubes, next_height_cubes, pos_to_events
 
     current_height_cubes = {tuple(cube['position']): cube for cube in graph['cubes'] if cube['position'][2] == height} # We used to use takewhile because it would stop as soon as it started reading gates that were too late to save time, but takewhile produces an iterator with other properties that weren't beneficial
     next_height_cubes = {tuple(cube['position']): cube for cube in graph['cubes'] if cube['position'][2] == height + 1}
@@ -888,8 +901,7 @@ def step_one_height():
                 pos_to_events[gate_pos].remove(ev)
                 cultivation_round[target[:2]] = False # consumed: the square starts a fresh cultivation from scratch
                 if undelivered_fractional_ticks:
-                    delay += undelivered_fractional_ticks / CUBE_DISTANCE
-                    delay_planes.append((height, 'fractional'))
+                    record_delay('fractional', undelivered_fractional_ticks)
                     undelivered_fractional_ticks = 0
     delay_whole_circuit = False
 
@@ -919,6 +931,7 @@ def step_one_height():
                 delay_whole_circuit = True
                 continue
             if _delay_gate(unrouted_active_t_gate[0]):
+                record_delay('commutative', 0)
                 continue
             delay_whole_circuit = True # nothing above this gate is legal yet: the circuit delays, and the retry after the fold takes the layer it opens
         if delay_whole_circuit:
@@ -930,9 +943,8 @@ def step_one_height():
                         new_fractional_delay_found = True
         if not delay_whole_circuit or undelivered_fractional_ticks < CUBE_DISTANCE:
             return 'repeat' # old while-level continue: re-decide the same height without advancing
-        delay += 1
+        record_delay('full_cube', CUBE_DISTANCE)
         prepaid_layers += 1 # the fold below inserts one layer, and the CUBE_DISTANCE cycles the fractional loop just spent ARE that layer's cycles -- whichever pass walks onto it must not charge them twice
-        delay_planes.append((height, 'whole'))
         undelivered_fractional_ticks = 0
         # The following 19 LOC are to pin cubes and pipes that terminate so that they are not delayed and clog up the graph, i.e. pipes and cubes that form a perfectly vertical path and terminate in Y-basis or conditional X-/Z-basis measurements
         _kinds = {tuple(c['position']): c['kind'] for c in graph['cubes']}
@@ -1036,8 +1048,7 @@ def step_one_height():
     else:
         new_fractional_delay_found = False
     if undelivered_fractional_ticks:
-        delay += undelivered_fractional_ticks / CUBE_DISTANCE
-        delay_planes.append((height, 'fractional'))
+        record_delay('fractional', undelivered_fractional_ticks)
         undelivered_fractional_ticks = 0
     for square_i in product(range(nx), range(ny)):
         if cultivated(square_i) and ((square_i + (height,)) in current_height_cubes or (square_i + (height,)) in baked_cubes):
@@ -1069,7 +1080,23 @@ while payload['t_gate_positions']: # parking a solo T-gate takes it out of the w
 
 if payload['t_gate_positions']: # a non-empty queue means the drain starved and the delay below is not a complete circuit
     print(f'WARNING: {len(payload["t_gate_positions"])} T-gates never made it back into the circuit')
-print(f'Total delay: {delay}')
+print(f'Total delay: {sum(delay_rounds.values()) / CUBE_DISTANCE}')
+print(f'{"Delay type":<12} {"Triggers":>8} {"Added ECC rounds":>17} {"Added volume (logical cubes)":>29}')
+delay_rows = []
+for kind in ('commutative', 'fractional', 'full_cube'):
+    count, rounds = delay_counts[kind], delay_rounds[kind]
+    volume = nx * ny * rounds / CUBE_DISTANCE
+    delay_rows.append((kind, count, rounds, volume))
+    print(f'{kind:<12} {count:>8} {rounds:>17} {volume:>29.6f}')
+
+if delay_stats_path:
+    delay_stats_path.parent.mkdir(parents=True, exist_ok=True)
+    with delay_stats_path.open('w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(('distance', 'seed', 'footprint_patches', 't_gates_remaining',
+                         'delay_type', 'triggers', 'added_ecc_rounds', 'added_volume_cubes'))
+        run = (CUBE_DISTANCE, TRIAL_SEED, nx * ny, len(payload['t_gate_positions']))
+        writer.writerows(run + row for row in delay_rows)
 
 
 _final_pipe_dirs = defaultdict(set)

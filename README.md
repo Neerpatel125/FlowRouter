@@ -13,5 +13,15 @@ nomsc.py:
 - Output block graph HTML with ```--html```.
 msc.py:
 - Choose distance simulation with ```--distance {11,13,15}```.
+- Each run prints a delay breakdown. To save it as CSV, run `python src/msc.py --distance 13 --delay-stats result/delays_d13.csv` after Part A.
+
+| Delay type | One trigger | Added bounding spacetime volume (logical cubes) |
+| --- | --- | --- |
+| `commutative` | One successful move along a qubit column, including any gates moved together | 0 |
+| `fractional` | One circuit-wide wait that ends after `r` ECC rounds, with `0 < r < d` | `nx * ny * r / d` |
+| `full_cube` | One inserted layer when a wait reaches `d` ECC rounds | `nx * ny` |
+
+Here `nx * ny` is the allocated patch footprint and `d` is the code distance. A wait shared by several gates counts once, and its rounds are charged to the type it ends in. The CSV includes the distance, trial seed, and footprint. A nonzero `t_gates_remaining` marks a partial simulation.
+
 ## Misc.
 The `/augment` folder is used to calculate/explain various rate sampling parameters for MSC, since straight MC simulation is currently unsupported by this program and PureMagic (the main comparison), and slows down the `msc.py` simulation considerably. The code also features an optional Rust accelerator.
