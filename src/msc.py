@@ -18,6 +18,7 @@ from tqdm import tqdm
 import argparse
 from enum import Enum
 from cultivation_rate_calculation import RESCALED_CULTIVATION_PARAMETER as _RESCALED
+from nomsc import bounding_box
 
 
 class CubeDistance(Enum):
@@ -50,6 +51,9 @@ VARIANT = 'b_branching' # A delaying T-gate drags the 1-qubit gates above it up 
 MAX_HEIGHT = int(os.environ.get('TOPOLS_MAX_HEIGHT', '2000')) # safety valve: parking changes the loop's termination argument, and this loop has a history of livelocking
 with open(Path('../result/pbp_log.pkl'), 'rb') as f:
     payload = pickle.load(f)
+if 't_gate_free_magic_paths' in payload:
+    sys.exit('pbp_log.pkl is from a free-magic Part A run, which has no cultivation to simulate; '
+             'record it with src/nomsc.py --variant free_magic --volume-stats CSV')
 # We'll pass nx and ny through the results package somewhere
 _xs = int(math.ceil(math.sqrt(payload['num_qubits'])))
 _ys = int(math.ceil(payload['num_qubits'] / _xs))
@@ -104,6 +108,10 @@ def cultivated(square):
 
 
 graph = json.loads(Path('../result/a_clean.json').read_text())
+
+
+DELAY_TYPES = ('commutative', 'fractional', 'full_cube')
+part_a_bbox = bounding_box(graph['cubes']) # the routed circuit before any delay is inserted
 
 height = 0 # We define the height of an ECC as the height at its base
 
@@ -1083,19 +1091,29 @@ if payload['t_gate_positions']: # a non-empty queue means the drain starved and 
 print(f'Total delay: {sum(delay_rounds.values()) / CUBE_DISTANCE}')
 print(f'{"Delay type":<12} {"Triggers":>8} {"Added ECC rounds":>17} {"Added volume (logical cubes)":>29}')
 delay_rows = []
-for kind in ('commutative', 'fractional', 'full_cube'):
+for kind in DELAY_TYPES:
     count, rounds = delay_counts[kind], delay_rounds[kind]
     volume = nx * ny * rounds / CUBE_DISTANCE
-    delay_rows.append((kind, count, rounds, volume))
+    delay_rows.append((kind, count, rounds, rounds / CUBE_DISTANCE, volume))
     print(f'{kind:<12} {count:>8} {rounds:>17} {volume:>29.6f}')
+
+# Full-cube delays fold a real layer into the graph, so its height already counts them; fractional waits are
+# ECC rounds with no layer of their own, so they lengthen the time axis on top of it.
+bbox_x, bbox_y, bbox_z = bounding_box(graph['cubes'])
+bbox_t = bbox_z + delay_rounds['fractional'] / CUBE_DISTANCE
+spacetime_volume = bbox_x * bbox_y * bbox_t
+part_a_volume = math.prod(part_a_bbox)
+print(f'Bounding box: {bbox_x} x {bbox_y} x {bbox_t:g} = {spacetime_volume:.6f} logical cubes (before delays: {part_a_volume})')
 
 if delay_stats_path:
     delay_stats_path.parent.mkdir(parents=True, exist_ok=True)
     with delay_stats_path.open('w', newline='') as f:
         writer = csv.writer(f)
         writer.writerow(('distance', 'seed', 'footprint_patches', 't_gates_remaining',
-                         'delay_type', 'triggers', 'added_ecc_rounds', 'added_volume_cubes'))
-        run = (CUBE_DISTANCE, TRIAL_SEED, nx * ny, len(payload['t_gate_positions']))
+                         'bbox_x', 'bbox_y', 'bbox_t', 'spacetime_volume_cubes', 'part_a_volume_cubes',
+                         'delay_type', 'triggers', 'added_ecc_rounds', 'added_height_cubes', 'added_volume_cubes'))
+        run = (CUBE_DISTANCE, TRIAL_SEED, nx * ny, len(payload['t_gate_positions']),
+               bbox_x, bbox_y, bbox_t, spacetime_volume, part_a_volume)
         writer.writerows(run + row for row in delay_rows)
 
 

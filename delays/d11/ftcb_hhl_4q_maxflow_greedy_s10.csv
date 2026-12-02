@@ -1,4 +1,0 @@
-distance,seed,footprint_patches,t_gates_remaining,delay_type,triggers,added_ecc_rounds,added_volume_cubes
-11,10,25,0,commutative,5,0,0.0
-11,10,25,0,fractional,27,119,270.45454545454544
-11,10,25,0,full_cube,18,198,450.0

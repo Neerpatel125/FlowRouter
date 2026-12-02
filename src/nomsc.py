@@ -1020,22 +1020,74 @@ class FreeMagicCompiler(Compiler):
 VARIANTS = {'basic': Compiler, 'free_magic': FreeMagicCompiler}
 
 
+def bounding_box(cubes):
+    """(x, y, z) extent of a block graph in logical cubes. Ports are open boundaries, not cubes: the I/O
+    ports sit one layer below and above the circuit, and free-magic injection ports sit just outside the patch."""
+    positions = [cube['position'] for cube in cubes if cube['kind'] != 'PORT']
+    return tuple(max(p[a] for p in positions) - min(p[a] for p in positions) + 1 for a in range(3))
+
+
+def free_magic_compiler(routing, mapping):
+    """The free-magic compiler for a routing (maxflow: this file, greedy: euclidean_bfs.py) and an initial mapping.
+    Without a mapping each keeps its own: snake (or TOPOLS_MAPPING) for maxflow, spectral for greedy."""
+    if routing == 'greedy':
+        from euclidean_bfs import FreeMagicCompiler as routed # imported here: euclidean_bfs is a sibling script, not a dependency
+    else:
+        routed = FreeMagicCompiler
+    if mapping is None:
+        return routed
+    if mapping == 'greedy':
+        os.environ['TOPOLS_MAPPING'] = 'greedy' # initial_qubit_mapping reads it whenever lsmap is off
+    return type(routed.__name__, (routed,), {'USE_LSMAP': mapping == 'spectral'})
+
+
+def write_volume_stats(path, circuit, routing, mapping, compiler):
+    """Free magic has no delays: the spacetime volume is the Part A block graph's box, widened by the ring of
+    squares around the patch that the T-states arrive on, (x + 2) * (y + 2) * height."""
+    import csv
+    import json
+    graph = json.loads((_SRC.parent / 'result' / 'a_clean.json').read_text())
+    x, y, t = bounding_box(graph['cubes'])
+    bbox = (x + 2, y + 2, t)
+    volume = bbox[0] * bbox[1] * bbox[2]
+    print(f'Bounding box: {bbox[0]} x {bbox[1]} x {bbox[2]} = {volume} logical cubes (free magic, ring included)')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('w', newline='') as f:
+        writer = csv.writer(f)
+        writer.writerow(('circuit', 'routing', 'mapping', 'mapping_seed', 'footprint_patches',
+                         'bbox_x', 'bbox_y', 'bbox_t', 'spacetime_volume_cubes'))
+        writer.writerow((circuit, routing, mapping, int(os.environ.get('TOPOLS_MAPPING_SEED', '0')),
+                         (compiler.nx + 2) * (compiler.ny + 2), *bbox, volume))
+
+
 def parse_arguments(argv = None):
     cli = argparse.ArgumentParser(description = "Part A compiler: cultivation-aware behaviour by default, free-magic with --variant free_magic.")
     cli.add_argument('--variant', choices = tuple(VARIANTS), default = 'basic', help = 'which original compiler to reproduce (default: basic)')
     cli.add_argument('--circuit', default = None, help = 'benchmark name (read from benchmark/<name>.qasm) or the path of a .qasm file (default: adder_4q for basic, graphstate_100 for free_magic)')
     cli.add_argument('--html', action = 'store_true', help = 'also write the block-graph HTML (default: off; pickle and JSON are always written)')
-    return cli.parse_args(argv)
+    free_magic = cli.add_argument_group('free magic', 'trial settings for --variant free_magic')
+    free_magic.add_argument('--routing', choices = ('maxflow', 'greedy'), help = 'maxflow routing (this file) or greedy single-pair BFS (euclidean_bfs.py) (default: maxflow)')
+    free_magic.add_argument('--mapping', choices = ('spectral', 'greedy'), help = "initial qubit mapping (default: the routing's own, snake or TOPOLS_MAPPING for maxflow and spectral for greedy)")
+    free_magic.add_argument('--volume-stats', type = Path, metavar = 'CSV', help = 'write the bounding spacetime volume to this CSV file')
+    args = cli.parse_args(argv)
+    if args.variant != 'free_magic' and (args.routing or args.mapping or args.volume_stats):
+        cli.error('--routing, --mapping and --volume-stats need --variant free_magic; msc.py records the cultivation-aware setting')
+    return args
 
 
 def main(argv = None):
     start_dir = Path.cwd()
     args = parse_arguments(argv)
-    compiler_class = VARIANTS[args.variant]
+    compiler_class = free_magic_compiler(args.routing or 'maxflow', args.mapping) if args.variant == 'free_magic' else VARIANTS[args.variant]
     circuit_name = args.circuit
     qasm_path = start_dir / circuit_name if circuit_name.endswith('.qasm') else _SRC.parent / 'benchmark' / f'{circuit_name}.qasm'
+    volume_stats = (start_dir / args.volume_stats) if args.volume_stats else None
     os.chdir(_SRC)
-    compiler_class(pyzx.Circuit.load(qasm_path), maxflow_accelerator, write_html = args.html).run()
+    compiler = compiler_class(pyzx.Circuit.load(qasm_path), maxflow_accelerator, write_html = args.html)
+    compiler.run()
+    if volume_stats:
+        mapping = args.mapping or ('spectral' if compiler_class.USE_LSMAP else os.environ.get('TOPOLS_MAPPING', 'snake'))
+        write_volume_stats(volume_stats, Path(circuit_name).stem, args.routing or 'maxflow', mapping, compiler)
 
 
 if __name__ == '__main__':
