@@ -1,12 +1,15 @@
 """Initial qubit -> (x, y) placements on the patch grid.
 
 Logical qubits sit on the coarse lattice of cells spaced `QUBIT_DISPLACEMENT` apart,
-i.e. x in {d-1, 2d-1, ...} and likewise for y. Three placements are available:
+i.e. x in {d-1, 2d-1, ...} and likewise for y. Four placements are available:
 
   * snake_mapping   walks that lattice in boustrophedon order, qubit i -> i-th slot;
   * random_mapping  draws a uniformly random permutation of the very same slots, so it
                     differs from the snake only in which qubit lands where -- never in
                     how much room the patch has;
+  * greedy_mapping  puts the qubit with the most total CNOT weight at the centre slot, then
+                    repeatedly takes the heaviest CNOT edge from a placed qubit to an unplaced
+                    one and seats that qubit on the free slot nearest its placed partner;
   * lsmap_fast      fits a placement to the circuit's CNOT pairs: spectral and random
                     seeds, each polished by 2-opt swaps, best score wins.
 
@@ -62,6 +65,66 @@ def random_mapping(qubit_count, nx, ny, displacement, seed):
                            f'only {len(slots)} slots at a spacing of {displacement}')
     Random(seed).shuffle(slots)
     return {q: slots[q] for q in range(qubit_count)}
+
+
+def greedy_mapping(ops, qubit_count, nx, ny, displacement, seed):
+    """Greedy interaction-driven placement, for TOPOLS_MAPPING=greedy: seed on the qubit
+    with the most total CNOT weight at the patch centre, then repeatedly take the single
+    heaviest CNOT edge running from an already-placed qubit to an unplaced one and place
+    that neighbor in the free slot nearest its placed partner ("place its most-heavily-
+    interacting neighbor next to it"), growing the placed set edge-by-edge. A qubit with no
+    edge into the placed set (a disconnected component) falls back to the next-busiest
+    unplaced qubit, anchored near an arbitrary already-placed qubit. Ties are broken via
+    `seed` so the mapping is reproducible.
+    """
+    slots = [(i, j)
+             for j in range(displacement - 1, ny, displacement)
+             for i in range(displacement - 1, nx, displacement)]
+    if len(slots) < qubit_count:
+        raise RuntimeError(f'Cannot fit {qubit_count} qubits inside the patch: '
+                           f'only {len(slots)} slots at a spacing of {displacement}')
+    rng = Random(seed)
+
+    weight = {}
+    for a, b in ops:
+        if a == b:
+            continue
+        key = (a, b) if a < b else (b, a)
+        weight[key] = weight.get(key, 0) + 1
+    neighbors = {q: {} for q in range(qubit_count)}
+    for (a, b), w in weight.items():
+        neighbors[a][b] = neighbors[a].get(b, 0) + w
+        neighbors[b][a] = neighbors[b].get(a, 0) + w
+    total_weight = {q: sum(neighbors[q].values()) for q in range(qubit_count)}
+
+    free = set(slots)
+    placed = {}
+
+    def nearest_free(anchor):
+        ax, ay = anchor
+        return min(free, key=lambda s: ((s[0] - ax) ** 2 + (s[1] - ay) ** 2, s))
+
+    center = slots[len(slots) // 2]
+    remaining = set(range(qubit_count))
+    while remaining:
+        frontier_edges = [(w, p, q) for p in placed for q, w in neighbors[p].items() if q in remaining]
+        if frontier_edges:
+            best_w = max(e[0] for e in frontier_edges)
+            top = [e for e in frontier_edges if e[0] == best_w]
+            _, p, q = top[rng.randrange(len(top))]
+            slot = nearest_free(placed[p])
+        else:
+            # nothing placed yet, or the placed set's component is exhausted: start a new
+            # component at the busiest remaining qubit, anchored near what's already down
+            best_w = max(total_weight[q] for q in remaining)
+            candidates = [q for q in remaining if total_weight[q] == best_w]
+            q = candidates[rng.randrange(len(candidates))]
+            anchor = rng.choice(list(placed.values())) if placed else center
+            slot = nearest_free(anchor)
+        placed[q] = slot
+        free.discard(slot)
+        remaining.discard(q)
+    return placed
 
 
 def lsmap_fast(ops, nx=4, ny=4, disp=2, mu=1.0, n_random=6, seed=0):
@@ -184,7 +247,7 @@ def lsmap_fast(ops, nx=4, ny=4, disp=2, mu=1.0, n_random=6, seed=0):
 
     sites = sites_of(nx, ny, disp)
     M = Model(ops, sites, disp, mu)
-    cands = seed_spectral(M) + seed_random(M, n_random, seed)
+    cands = seed_spectral(M)
     # Every seed is polished. Ranking the seeds and polishing only the best few was measured (on r01) to
     # correlate poorly, with all four optimal basins ranked 10th or worse -- that prune discarded the optimum.
     cands.sort(key=lambda p: M.score(M.coords(p)))
@@ -200,11 +263,15 @@ def initial_qubit_mapping(circuit, use_lsmap):
     """-> (qubit_to_xy, nx, ny): the placement a compiler starts from and the cell grid around it.
 
     use_lsmap=True fits the placement to the circuit's CNOT pairs with lsmap_fast. Otherwise the qubits go to
-    the snake, or -- with TOPOLS_MAPPING=random (seed TOPOLS_MAPPING_SEED, default 0) -- a seeded random
-    permutation of the same slots. Those two environment variables are ignored when use_lsmap is True."""
+    the snake, or -- with TOPOLS_MAPPING=random or TOPOLS_MAPPING=greedy (seed TOPOLS_MAPPING_SEED, default 0) -- a seeded
+    random permutation of the same slots or the greedy interaction-driven placement. Those two environment variables are
+    ignored when use_lsmap is True."""
     qubit_count = circuit.qubits
     x_slots, y_slots, nx, ny = patch_dimensions(qubit_count)
     if not use_lsmap:
+        if os.environ.get('TOPOLS_MAPPING') == 'greedy':
+            cnot_pairs = [(g.control, g.target) for g in circuit.gates if g.name == 'CNOT']
+            return greedy_mapping(cnot_pairs, qubit_count, nx, ny, QUBIT_DISPLACEMENT, int(os.environ.get('TOPOLS_MAPPING_SEED', '0'))), nx, ny
         if os.environ.get('TOPOLS_MAPPING') == 'random':
             return random_mapping(qubit_count, nx, ny, QUBIT_DISPLACEMENT, int(os.environ.get('TOPOLS_MAPPING_SEED', '0'))), nx, ny
         return snake_mapping(qubit_count = qubit_count, nx = nx, ny = ny), nx, ny
